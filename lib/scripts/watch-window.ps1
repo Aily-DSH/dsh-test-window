@@ -38,12 +38,13 @@
       accepts.
 #>
 param(
+  [string]$SpecFile = '',
   [string]$PidFile = '',
-  [Parameter(Mandatory = $true)][string]$OutFile,
-  [Parameter(Mandatory = $true)][int]$X,
-  [Parameter(Mandatory = $true)][int]$Y,
-  [Parameter(Mandatory = $true)][int]$W,
-  [Parameter(Mandatory = $true)][int]$H,
+  [string]$OutFile = '',
+  [int]$X = 0,
+  [int]$Y = 0,
+  [int]$W = 0,
+  [int]$H = 0,
   [switch]$Maximize,
   [switch]$TopMost,
   [switch]$Foreground,
@@ -65,6 +66,28 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $startedAt = Get-Date
+
+if ($SpecFile -ne '') {
+  $specRaw = [System.IO.File]::ReadAllText($SpecFile, [System.Text.Encoding]::UTF8)
+  $spec = $specRaw | ConvertFrom-Json
+  if ($null -ne $spec.outFile) { $OutFile = [string]$spec.outFile }
+  if ($null -ne $spec.spawnFile) { $SpawnFile = [string]$spec.spawnFile }
+  if ($null -ne $spec.command) { $Command = [string]$spec.command }
+  if ($null -ne $spec.cwd) { $Cwd = [string]$spec.cwd }
+  if ($null -ne $spec.titleContains) { $TitleContains = [string]$spec.titleContains }
+  if ($null -ne $spec.x) { $X = [int]$spec.x }
+  if ($null -ne $spec.y) { $Y = [int]$spec.y }
+  if ($null -ne $spec.w) { $W = [int]$spec.w }
+  if ($null -ne $spec.h) { $H = [int]$spec.h }
+  if ($null -ne $spec.maximize -and [bool]$spec.maximize) { $Maximize = [switch]::Present }
+  if ($null -ne $spec.topMost -and [bool]$spec.topMost) { $TopMost = [switch]::Present }
+  if ($null -ne $spec.focus) { $Focus = [string]$spec.focus }
+  if ($null -ne $spec.idleMs) { $IdleMs = [int]$spec.idleMs }
+  if ($null -ne $spec.timeoutMs) { $TimeoutMs = [int]$spec.timeoutMs }
+  if ($null -ne $spec.settleMs) { $SettleMs = [int]$spec.settleMs }
+  if ($null -ne $spec.includeChildren -and [bool]$spec.includeChildren) { $IncludeChildren = [switch]::Present }
+}
+if ($OutFile -eq '') { throw 'OutFile is required' }
 
 # `-Foreground` is the old spelling of the `always` policy.
 if ($Foreground) { $Focus = 'always' }
@@ -348,12 +371,23 @@ public static class SpawnWin {
     IntPtr threadAttributes, bool inheritHandles, uint creationFlags, IntPtr environment,
     string currentDirectory, ref STARTUPINFO startupInfo, out PROCESS_INFORMATION processInfo);
 
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool CloseHandle(IntPtr hObject);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint exitCode);
+
+  public struct SpawnResult {
+    public int Pid;
+    public IntPtr HProcess;
+  }
+
   const uint CREATE_NEW_CONSOLE = 0x00000010;
   const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
   const uint STARTF_USESHOWWINDOW = 0x00000001;
   const short SW_HIDE = 0;
 
-  public static int Hidden(string app, string commandLine, string currentDirectory) {
+  public static SpawnResult Hidden(string app, string commandLine, string currentDirectory) {
     var info = new STARTUPINFO();
     info.cb = Marshal.SizeOf(typeof(STARTUPINFO));
     info.dwFlags = (int)STARTF_USESHOWWINDOW;
@@ -363,7 +397,8 @@ public static class SpawnWin {
       CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT, IntPtr.Zero,
       string.IsNullOrEmpty(currentDirectory) ? null : currentDirectory, ref info, out processInfo);
     if (!ok) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-    return processInfo.dwProcessId;
+    if (processInfo.hThread != IntPtr.Zero) CloseHandle(processInfo.hThread);
+    return new SpawnResult { Pid = processInfo.dwProcessId, HProcess = processInfo.hProcess };
   }
 }
 '@
@@ -414,13 +449,23 @@ try { Set-Content -LiteralPath "$OutFile.ready" -Value ([string]$PID) -Encoding 
 # are the two things this avoids.
 $prevForeground = [WatchWin]::GetForegroundWindow()
 $spawnedPid = 0
+$spawnedHandle = [IntPtr]::Zero
 $spawnError = ''
+function Close-SpawnHandle {
+  if ($script:spawnedHandle -ne [IntPtr]::Zero) {
+    [SpawnWin]::CloseHandle($script:spawnedHandle) | Out-Null
+    $script:spawnedHandle = [IntPtr]::Zero
+  }
+}
 if ($Command -ne '') {
   $comspec = $env:ComSpec
   if (-not $comspec) { $comspec = "$env:SystemRoot\System32\cmd.exe" }
+  $cmdNormalized = $Command -replace '^\s*&\s+(?=["''])', ''
   try {
-    # Same quoting the host's shell would use: /s strips exactly the outer pair.
-    $spawnedPid = [SpawnWin]::Hidden($comspec, ('/d /s /c "' + $Command + '"'), $Cwd)
+    # Pass argv[0] explicitly so cmd.exe does not consume /d as argv[0].
+    $spawnRes = [SpawnWin]::Hidden($comspec, ('"' + $comspec + '" /d /s /c "' + $cmdNormalized + '"'), $Cwd)
+    $spawnedPid = $spawnRes.Pid
+    $spawnedHandle = $spawnRes.HProcess
   } catch {
     $spawnError = $_.Exception.Message
   }
@@ -534,8 +579,8 @@ function Show-Placed {
     [WatchWin]::ShowWindow($Handle, [WatchWin]::SW_SHOWNOACTIVATE) | Out-Null
   }
   if ($TopMost) {
-    [WatchWin]::SetWindowPos($Handle, [WatchWin]::HWND_TOPMOST, $X, $Y, $W, $H,
-      ([WatchWin]::SWP_NOACTIVATE -bor [WatchWin]::SWP_SHOWWINDOW)) | Out-Null
+    [WatchWin]::SetWindowPos($Handle, [WatchWin]::HWND_TOPMOST, 0, 0, 0, 0,
+      ([WatchWin]::SWP_NOMOVE -bor [WatchWin]::SWP_NOSIZE -bor [WatchWin]::SWP_NOACTIVATE -bor [WatchWin]::SWP_SHOWWINDOW)) | Out-Null
   }
   if (Test-FocusAllowed) {
     [WatchWin]::BringToFront($Handle) | Out-Null
@@ -717,6 +762,8 @@ $consoleFallback = $null
 $otherFallback = $null
 $pending = $null
 $pendingAt = $null
+$launcherExitedAt = $null
+$observedExitCode = $null
 
 while ((Get-Date) -lt $deadline) {
   if (((Get-Date) - $lastTreeScan).TotalMilliseconds -ge 300) {
@@ -742,6 +789,27 @@ while ((Get-Date) -lt $deadline) {
   }
   if ($found.console) { $consoleFallback = $found.console }
   if ($found.other) { $otherFallback = $found.other }
+
+  if ($spawnedHandle -ne [IntPtr]::Zero) {
+    [uint32]$rawExit = 0
+    if ([SpawnWin]::GetExitCodeProcess($spawnedHandle, [ref]$rawExit) -and $rawExit -ne 259) {
+      $observedExitCode = [int]$rawExit
+      if (-not $launcherExitedAt) { $launcherExitedAt = Get-Date }
+      if (((Get-Date) - $launcherExitedAt).TotalMilliseconds -ge 600 -and -not $pending -and -not $found.fresh) {
+        $treeNow = Get-ProcessTree -Roots $roots
+        foreach ($p in $treeNow) { [void]$pidSet.Add($p) }
+        $anyAlive = $false
+        foreach ($p in $pidSet) {
+          if ($p -eq [uint32]$spawnedPid) { continue }
+          try {
+            $proc = [System.Diagnostics.Process]::GetProcessById([int]$p)
+            if (-not $proc.HasExited) { $anyAlive = $true; break }
+          } catch { }
+        }
+        if (-not $anyAlive) { break }
+      }
+    }
+  }
   Start-Sleep -Milliseconds 12
 }
 
@@ -752,19 +820,18 @@ if (-not $target) { $target = $otherFallback }
 if (-not $target) { $target = $consoleFallback }
 
 if (-not $target) {
-  # A launcher that already exited with a non-zero code never had a chance to
-  # open anything: say so instead of blaming the timeout.
-  $exitCode = $null
-  if ($spawnedPid -gt 0) {
-    try {
-      $launcher = [System.Diagnostics.Process]::GetProcessById($spawnedPid)
-      if ($launcher.HasExited) { $exitCode = $launcher.ExitCode }
-    } catch { }
+  $exitCode = $observedExitCode
+  if ($null -eq $exitCode -and $spawnedHandle -ne [IntPtr]::Zero) {
+    [uint32]$rawExit = 0
+    if ([SpawnWin]::GetExitCodeProcess($spawnedHandle, [ref]$rawExit) -and $rawExit -ne 259) {
+      $exitCode = [int]$rawExit
+    }
   }
+  Close-SpawnHandle
   $failedBecauseExit = ($null -ne $exitCode) -and ($exitCode -ne 0)
   $none = [pscustomobject]@{
     ok = $false
-    reason = if ($failedBecauseExit) { 'command-failed' } else { 'no-window' }
+    reason = if ($failedBecauseExit) { 'command-failed' } elseif ($null -ne $exitCode) { 'process-exited' } else { 'no-window' }
     exitCode = $exitCode
     pids = @($pidSet)
     waitedMs = [int]((Get-Date) - $startedAt).TotalMilliseconds
@@ -778,6 +845,7 @@ if (-not $target) {
   $noneJson
   exit 2
 }
+Close-SpawnHandle
 
 $handle = $target.handle
 $title = $target.title
